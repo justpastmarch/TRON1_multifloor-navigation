@@ -3,7 +3,7 @@
 #   record NAME                 record raw LiDAR/IMU and the 2D inputs (/scan, odom, TF) into one mini PC BAG
 #                               (unit tron1-rawbag-NAME, sealed with remote_stair_record.sh seal NAME)
 #   fetch2d NAME DEST           copy only /scan, /tron/wheel_odom_raw, /tf, /tf_static of that BAG to DEST
-#   build NAME TRAJ PARAMS OUT  build the 3D cloud beside the BAG; copy back cloud.npz + result.json
+#   build NAME TRAJ PARAMS OUT  build the 3D map (Voxel-SLAM) beside the BAG; copy back cloud.npz + result.json
 set -Eeuo pipefail
 [[ $# -ge 2 && "$2" =~ ^[A-Za-z0-9_]+$ ]] || { echo 'Usage: remote_mapping_cloud.sh record NAME | fetch2d NAME DEST | build NAME TRAJECTORY PARAMS OUTPUT' >&2; exit 2; }
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -49,10 +49,11 @@ PY
         remote="$(ssh "${ssh_opts[@]}" "$target" "test -f '$raw' && test ! -e '$raw.active' && mktemp -d /tmp/tron1-cloud.XXXXXX")" || {
             echo "MiniPC raw BAG is missing or still recording: $raw" >&2; exit 1; }
         trap 'ssh "${ssh_opts[@]}" "$target" "rm -rf '"'"'$remote'"'"'" >/dev/null 2>&1 || true' EXIT
-        builder="${root}/src/mission_manager/src/mission_manager/mapping_cloud.py"
-        scp -q "${ssh_opts[@]}" "$builder" "$3" "$4" "${target}:${remote}/"
+        # Voxel-SLAM builder (falls back to point stacking in mapping_cloud.py when unavailable)
+        tools="${root}/src/mission_manager/src/mission_manager"
+        scp -q "${ssh_opts[@]}" "$tools/mapping_cloud.py" "$tools/mapping_voxelslam.py" "$3" "$4" "${target}:${remote}/"
         ssh "${ssh_opts[@]}" "$target" "$ros_env; \
-            nice -n 10 python3 -u '$remote/mapping_cloud.py' '$raw' '$remote/$(basename "$3")' '$remote/$(basename "$4")' '$remote/out'"
+            nice -n 10 python3 -u '$remote/mapping_voxelslam.py' '$raw' '$remote/$(basename "$3")' '$remote/$(basename "$4")' '$remote/out'"
         mkdir -p "$5"
         scp -q "${ssh_opts[@]}" "${target}:${remote}/out/cloud.npz" "${target}:${remote}/out/result.json" "$5/"
         ;;

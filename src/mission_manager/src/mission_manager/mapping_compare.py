@@ -82,7 +82,7 @@ def run_live(source, root, saved, stop=None, progress=None, cloud=None):
         def cloud_progress(fraction,detail=''):
             if stop and stop.is_set():raise RuntimeError('지도 생성 중단됨')
             elapsed=time.monotonic()-started
-            tell(2,'3D 지도 (원본 LiDAR)',fraction,elapsed*(1-fraction)/fraction if fraction>.05 else None)
+            tell(2,'3D 지도 (Voxel-SLAM)',fraction,elapsed*(1-fraction)/fraction if fraction>.05 else None)
         try:
             result=cloud(directory/'trajectory.json',root/key3,cloud_progress)
             result['key']=key3;report['results'].append(result)
@@ -108,7 +108,7 @@ def run_comparison(source, root, stop=None, progress=None, cloud=None):
     directory.mkdir()
     prepared=directory/'replay.bag'
     evidence=prepare_input(source,prepared)
-    steps=[('toolbox','2D 지도 (SLAM Toolbox 재생)')]+([('3d','3D 지도 (원본 LiDAR)')] if cloud else [])
+    steps=[('toolbox','2D 지도 (SLAM Toolbox 재생)')]+([('3d','3D 지도 (Voxel-SLAM)')] if cloud else [])
     report=dict(state='RUNNING',input=evidence,results=[],methods=[m for m,_ in steps],
                 accuracy='외부 실측 없음: 이 결과만으로 정확도를 판정할 수 없습니다.')
     if not cloud:report['cloud_note']='원본 LiDAR 기록이 없어 3D 지도는 만들지 않았습니다.'

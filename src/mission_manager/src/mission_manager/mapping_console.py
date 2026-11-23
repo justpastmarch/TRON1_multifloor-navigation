@@ -29,8 +29,10 @@ def cloud_params(env):
     path=Path(path);document=yaml.safe_load(path.read_text())
     calibration=Path(document['calibration'])
     if not calibration.is_absolute():calibration=path.parent/calibration
-    rotation=np.asarray(yaml.safe_load(calibration.read_text())['mapping']['extrinsic_R'],float).reshape(3,3)
-    return dict(base_from_lidar=document['base_from_lidar'],lidar_from_imu=rotation.T.tolist())
+    mapping=yaml.safe_load(calibration.read_text())['mapping']
+    rotation=np.asarray(mapping['extrinsic_R'],float).reshape(3,3)
+    return dict(base_from_lidar=document['base_from_lidar'],lidar_from_imu=rotation.T.tolist(),
+                imu_from_lidar=dict(R=rotation.ravel().tolist(),T=[float(v) for v in mapping.get('extrinsic_T',[0,0,0])]))
 
 
 def cloud_runner(command_prefix, params, log):
@@ -312,8 +314,8 @@ class MappingConsole:
         if raw.get('state')=='sealed' and raw.get('host')=='local':
             if not (directory/'raw.bag').is_file():
                 raise ValueError('이 기록의 원본 LiDAR는 미니 PC에 있습니다. 핫스팟 연결에서 지도 관리를 실행해(미니 PC 모드) 만드세요.')
-            from mission_manager import mapping_cloud
-            cloud=cloud_runner(['nice','-n','10',sys.executable,mapping_cloud.__file__,str(directory/'raw.bag')],cloud_params(self.env),directory/'cloud.log')
+            from mission_manager import mapping_voxelslam
+            cloud=cloud_runner(['nice','-n','10',sys.executable,mapping_voxelslam.__file__,str(directory/'raw.bag')],cloud_params(self.env),directory/'cloud.log')
             live=self._live_source(directory,source)
             if live:
                 from mission_manager.mapping_compare import run_live
@@ -376,8 +378,8 @@ class MappingConsole:
         atomic_json(directory/'source.json',dict(source=str(source)))
         raw=source.with_name(source.stem+'_raw.bag');cloud=None
         if raw.is_file():
-            from mission_manager import mapping_cloud
-            cloud=cloud_runner(['nice','-n','10',sys.executable,mapping_cloud.__file__,str(raw)],cloud_params(self.env),directory/'cloud.log')
+            from mission_manager import mapping_voxelslam
+            cloud=cloud_runner(['nice','-n','10',sys.executable,mapping_voxelslam.__file__,str(raw)],cloud_params(self.env),directory/'cloud.log')
         return run_comparison(directory/'input.bag',directory,self.cancel_event,self._progress(data),cloud)
 
     def close(self):
