@@ -67,6 +67,29 @@ class TwoFlightDownRouteTest(unittest.TestCase):
                 self.assertAlmostEqual(down['flight_1'][1][2], down['flight_2'][0][2])
                 self.assertAlmostEqual(down['flight_2'][1][2], 0.)
 
+    def test_descent_pivot_waits_for_next_flight_centerline(self):
+        for down_id, _, _ in ROUTES:
+            route = self.controller(down_id)
+            path = route['turn_path']
+            start, end = np.asarray(route['flight_2'], float)
+            forward = (end[:2] - start[:2]) / np.linalg.norm(end[:2] - start[:2])
+            side = np.array([-forward[1], forward[0]])
+            width = np.asarray(route['flight_2_polygon']) @ side
+            centre = float(start[:2] @ side)
+            # Largest offset whose body still fits the width (old early capture).
+            room = min(centre - width.min(), width.max() - centre) - .225 - .04
+            self.assertGreater(room, .15)
+            for offset, captured in ((room, False), (.10, True)):
+                with self.subTest(down_id=down_id, offset=offset):
+                    self.controller(down_id)
+                    self.c.begin_phase(Phase.TURN_TO_NEXT_FLIGHT, 100.)
+                    self.c.turn_index = 2
+                    pivot = np.asarray(path[2][:2], float)
+                    xy = pivot + (centre + offset - float(pivot @ side)) * side
+                    pose = np.eye(4); pose[:2, 3] = xy; pose[2, 3] = start[2]
+                    self.c._capture_landing_turn(pose, .03, False)
+                    self.assertEqual(self.c.turn_index, 3 if captured else 2, self.c._landing_turn_debug)
+
     def test_landing_turn_reuses_up_pivots_in_reverse(self):
         for down_id, up_id, _ in ROUTES:
             with self.subTest(down_id):

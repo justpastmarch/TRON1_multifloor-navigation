@@ -19,6 +19,10 @@ from scipy.spatial import ConvexHull, QhullError
 from .configuration import Direction
 from .stair_evidence import EvidenceReport, Phase
 
+# Landing pivot before the next flight: body center within this lateral
+# distance of that flight's centerline (route limit pivot_centerline_band_m).
+PIVOT_CENTERLINE_BAND_M = 0.15
+
 
 def wrap(value):
     return math.atan2(math.sin(value), math.cos(value))
@@ -395,7 +399,7 @@ class StairFeedback:
                            "pose_jump_xy_m", "pose_jump_z_m", "pose_jump_reobserve_sec",
                            "flight_end_advance_m", "flight_end_advance_sec", "flight_end_flat_tolerance_m", "flight_end_height_gap_m",
                            "turn_margin_recovery_m", "flight_margin_recovery_m", "landing_margin_recovery_m",
-                           "rotation_space_margin_m", "roof_pivot_radius_m"}
+                           "rotation_space_margin_m", "roof_pivot_radius_m", "pivot_centerline_band_m"}
         if not keys <= set(limits) or set(limits) - keys - optional_limits or any(type(v) not in (int, float) or not math.isfinite(v) or v <= 0 for v in limits.values()):
             raise ValueError("route limits require finite positive commissioning values: " + str(sorted(keys)))
         if limits.get("entry_corridor_yaw", .1) >= math.pi/2:
@@ -2039,6 +2043,17 @@ class StairFeedback:
             body = pose[:2,3]+footprint[:,0,None]*forward+footprint[:,1,None]*side
             width, projected = polygon @ side, body @ side
             if projected.min() < width.min()+margin or projected.max() > width.max()-margin:
+                return
+            # Pivot near the next flight's centerline, not at the first point the
+            # body fits its width: TRON1 drifts during in-place turns (2026-11-27
+            # 5F->RF: 0.28 m backward while pivoting 3 cm inside the width, then
+            # flight 2 began 0.21 m off-center and hit its support edge). Not a
+            # gate: the cross-landing leg still targets the centerline and its
+            # ordinary position completion applies if the band is never captured.
+            band = self.route['limits'].get('pivot_centerline_band_m', PIVOT_CENTERLINE_BAND_M)
+            offset = float((pose[:2,3]-flight[0,:2]) @ side)
+            self._landing_turn_debug.update(centerline_offset_m=offset, centerline_band_m=band)
+            if abs(offset) > band:
                 return
         if self.phase is Phase.ROOFTOP_TURN and index == 0:
             # Reach the middle neighborhood before an in-place roof turn.

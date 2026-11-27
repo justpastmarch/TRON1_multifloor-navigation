@@ -226,6 +226,21 @@ class LandingRegionTest(unittest.TestCase):
   c.begin_phase(Phase.TURN_TO_NEXT_FLIGHT,100.3);self.assertEqual(c.turn_index,0);self.assertEqual(c._landing_path(),c.route['turn_path'])
  def test_stale_geometry_does_not_select_new_pivot(self):
   w,c=self.setup_control();w.value=sample(2,100.2,x=2.5,z=1.99);c.evaluate(c.phase,100.8);self.assertEqual(c.turn_index,0)
+ def test_second_pivot_waits_for_next_flight_centerline(self):
+  # 2026-11-27 5F->RF: pivoted at y=1.14 (body 3 cm inside flight 2's width,
+  # centerline 1.47), drifted 0.28 m back while turning, then started flight 2
+  # 0.21 m off-center and hit its support edge.
+  for y,captured in ((1.14,False),(1.30,False),(1.33,True),(1.47,True),(1.61,True),(1.64,False)):
+   with self.subTest(y=y):
+    w,c=self.setup_control();c.turn_index=2
+    pose=np.eye(4);pose[:3,3]=[2.82,y,1.7]
+    c._capture_landing_turn(pose,.03,False)
+    self.assertEqual(c.turn_index,3 if captured else 2,c._landing_turn_debug)
+    self.assertAlmostEqual(abs(c._landing_turn_debug['centerline_offset_m']),abs(y-1.47))
+ def test_centerline_band_is_a_route_limit(self):
+  w,c=self.setup_control();c.route['limits']['pivot_centerline_band_m']=.35;c.turn_index=2
+  pose=np.eye(4);pose[:3,3]=[2.82,1.14,1.7]
+  c._capture_landing_turn(pose,.03,False);self.assertEqual(c.turn_index,3)
  def test_second_pivot_uses_arrived_position(self):
   w,c=self.setup_control();w.value=sample(2,100.2,x=2.5,z=1.99);c.evaluate(c.phase,100.21)
   c.turn_index=2;w.value=sample(3,100.4,x=2.5,y=1.4,z=1.99,yaw=math.pi/2);c.evaluate(c.phase,100.41)
@@ -278,7 +293,14 @@ class LandingRegionTest(unittest.TestCase):
   w.value=sample(4,100.6,x=2.78735,y=1.21810,z=1.8454,yaw=math.pi/2)
   result=c.evaluate(c.phase,100.61)
   self.assertFalse(result.faulted,c.debug)
-  self.assertEqual(c.turn_index,3)  # already inside the second-flight lateral corridor
+  # Inside flight 2's width but 0.25 m off its centerline: keep crossing
+  # (2026-11-27: pivoting this far out ended at flight 2's support edge).
+  self.assertEqual(c.turn_index,2,c.debug)
+  self.assertGreater(c.command()[0],0.)
+  w.value=sample(5,100.8,x=2.78735,y=1.35,z=1.8454,yaw=math.pi/2)
+  result=c.evaluate(c.phase,100.81)
+  self.assertFalse(result.faulted,c.debug)
+  self.assertEqual(c.turn_index,3)  # near the second-flight centerline
   self.assertEqual(c.command()[0],0.)
   self.assertGreater(c.command()[1],0.)
 
