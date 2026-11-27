@@ -36,6 +36,44 @@ class ProgressAwareClient:
         self.user_cancel = False
         self.cancel_at = None
         self.finished = threading.Event()
+        # Stair-entry slow zone: (radius_m, max_vel_x, floor_id) or None.
+        self.slow_zone = None
+        self.slow_active = False
+        self.slow_thread = None
+
+    def set_stair_slow_zone(self, zone):
+        """Cap NAV speed once within a straight-line radius of a stair entry.
+
+        2026-11-27 5F->RF: arriving diagonally at 0.37 m/s, a wheel struck the
+        first riser (2 g). The cap uses the existing speed configuration path;
+        it never stops or cancels navigation.
+        """
+        if zone is not None and (len(zone) != 3 or not all(math.isfinite(v) and v > 0 for v in zone[:2])):
+            raise ValueError('stair slow zone needs a positive finite radius and speed')
+        with self.lock:
+            self.slow_zone = None if zone is None else tuple(zone)
+            self.slow_active = False
+
+    def _apply_slow_zone(self, zone):
+        try:
+            self.configure_floor_speed(zone[2], cap=zone[1])
+            rospy.loginfo('NAV stair-entry slow zone: max_vel_x %.2f within %.1f m', zone[1], zone[0])
+        except Exception as error:
+            rospy.logwarn('NAV stair-entry slow zone not applied: %s', error)
+
+    def restore_speed(self):
+        """Undo the slow-zone cap after the goal (the next goal sets its own speed)."""
+        with self.lock:
+            zone, active, thread = self.slow_zone, self.slow_active, self.slow_thread
+            self.slow_active = False
+        if not active or zone is None:
+            return
+        if thread is not None:
+            thread.join(3.0)
+        try:
+            self.configure_floor_speed(zone[2])
+        except Exception as error:
+            rospy.logwarn('NAV speed restore after stair-entry slow zone failed: %s', error)
 
     def set_arrival_region(self, region):
         if region is not None and (len(region)!=2 or any(not math.isfinite(v) or v<=0 for v in region)):
@@ -78,6 +116,15 @@ class ProgressAwareClient:
                 yaw = math.atan2(2*(q.w*q.z+q.x*q.y), 1-2*(q.y*q.y+q.z*q.z))
                 now = self.clock()
                 self.guard.observe(p.position.x, p.position.y, yaw, now)
+                zone = self.slow_zone
+                if (zone is not None and not self.slow_active and hasattr(self, 'configure_floor_speed')
+                        and math.hypot(p.position.x-target[0], p.position.y-target[1]) <= zone[0]):
+                    self.slow_active = True
+                    # The RPC is bounded but may take ~seconds; keep it off the
+                    # actionlib feedback thread and outside this lock.
+                    self.slow_thread = threading.Thread(target=self._apply_slow_zone, args=(zone,),
+                                                        name='nav-stair-slow-zone', daemon=True)
+                    self.slow_thread.start()
                 if self.entry_approach:
                     distance = math.hypot(p.position.x-target[0], p.position.y-target[1])
                     angle = abs(math.atan2(math.sin(yaw-target[2]), math.cos(yaw-target[2])))
@@ -178,8 +225,11 @@ class ProgressAwareClient:
         self.client.cancel_goal()
 
 
-def configure_floor_speed(floor_id):
-    """Use the original linear limit outside RF; never compound the scale."""
+def configure_floor_speed(floor_id, cap=None):
+    """Use the original linear limit outside RF; never compound the scale.
+
+    ``cap`` (stair-entry slow zone) lowers the limit, never raises it.
+    """
     global _nav_limit_revision
     from dynamic_reconfigure.msg import DoubleParameter, StrParameter
     from dynamic_reconfigure.srv import Reconfigure, ReconfigureRequest
@@ -187,6 +237,8 @@ def configure_floor_speed(floor_id):
     base = float(rospy.get_param('~nav_default_max_vel_x', 0.30))
     scale = float(rospy.get_param('~nav_rooftop_speed_scale', 0.70)) if floor_id == 'RF' else 1.0
     limit = base*scale
+    if cap is not None:
+        limit = min(limit, float(cap))
     if not math.isfinite(limit) or limit <= 0:
         raise ValueError('NAV linear speed must be positive and finite')
     # Reserve command ordering before either RPC; a delayed earlier call must

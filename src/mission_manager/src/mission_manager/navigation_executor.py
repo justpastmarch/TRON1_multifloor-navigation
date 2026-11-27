@@ -155,6 +155,9 @@ class NavigationExecutor:
             arrival_dwell_sec=float(rospy.get_param('~nav_arrival_dwell_sec', 0.5)))
         from mission_manager.ros_navigation_progress import configure_floor_speed
         client.configure_floor_speed = configure_floor_speed
+        # Straight-line radius and speed cap near stair entries (UP and DOWN).
+        client.stair_slow_zone = (float(rospy.get_param('~nav_stair_entry_slow_radius_m', 1.5)),
+                                  float(rospy.get_param('~nav_stair_entry_max_vel_x', 0.15)))
         clear_costmaps = rospy.ServiceProxy(CLEAR_COSTMAPS_SERVICE, Empty)
 
         def clear() -> None:
@@ -217,6 +220,11 @@ class NavigationExecutor:
                 configure_speed = getattr(self._runtime.action_client, 'configure_floor_speed', None)
                 if configure_speed is not None:
                     configure_speed(request.location.floor_id)
+                slow_zone = getattr(self._runtime.action_client, 'set_stair_slow_zone', None)
+                if slow_zone is not None:
+                    zone = getattr(self._runtime.action_client, 'stair_slow_zone', None)
+                    slow_zone((zone[0], zone[1], request.location.floor_id)
+                              if request.entry_approach and zone else None)
                 goal = self._build_goal(request.location)
                 token = self._send_if_eligible(goal, cancellation_requested)
                 if token is None:
@@ -257,6 +265,9 @@ class NavigationExecutor:
                     return NavigationResult(request.location.id, NavigationOutcome.CANCELLED, status, attempt)
             raise NavigationLifecycleError("retry loop did not return")
         finally:
+            restore = getattr(self._runtime.action_client, 'restore_speed', None)
+            if restore is not None:
+                restore()
             with self._lifecycle_lock:
                 self._executing = False
                 if self._active_token is not None and self._terminal_token == self._active_token:
