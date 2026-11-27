@@ -55,8 +55,17 @@ class FakeActionClient:
 
 
 class FakeNavigation:
+    def __init__(self) -> None:
+        self.requests = []
+        self.outcome = "SUCCEEDED"
+
     def prepare_for_stair(self) -> None:
         return None
+
+    def execute(self, request, cancellation_requested=None):
+        from mission_manager.navigation_executor import NavigationOutcome, NavigationResult
+        self.requests.append(request)
+        return NavigationResult(request.location.id, NavigationOutcome(self.outcome), GoalStatus.SUCCEEDED, 1)
 
 
 class FakeState:
@@ -106,9 +115,9 @@ class FakeAdmission:
         self.cleared.append(token)
 
 
-def resources(state: FakeState, scan_profiles=(), scan_recorder=None, stair_admission=None) -> RosSegmentResources:
+def resources(state: FakeState, scan_profiles=(), scan_recorder=None, stair_admission=None, navigation=None) -> RosSegmentResources:
     return RosSegmentResources(
-        navigation=FakeNavigation(),
+        navigation=navigation or FakeNavigation(),
         state=state,
         locations=(Location("home", "3F", "home", 0.0, 0.0, 0.0),),
         scan_profiles=scan_profiles,
@@ -289,6 +298,49 @@ class RosSegmentIdentifierTest(unittest.TestCase):
         self.assertFalse(admission.recheck().accepted)
         self.assertEqual(state.entry_snapshot_calls, 1)
         self.assertEqual(state.entry_wait_calls, 1)
+
+    def _run_stair_with_refiner(self, refiner, navigation, cancelled=lambda: False):
+        stair_client = FakeActionClient(SimpleNamespace(result_code=StairTraversalResult.OK, reason=""))
+        floor_client = FakeActionClient(SimpleNamespace())
+        segment = RouteSegment(SegmentType.STAIR, "home", "stair_landing", "3F", "4F",
+                               "edge_3f_4f", "stair_a", "cautious_up", None, "home")
+        with mock.patch("mission_manager.ros_segments.actionlib.SimpleActionClient",
+                        side_effect=(stair_client, floor_client)), \
+                mock.patch("mission_manager.ros_segments.rospy.get_param", side_effect=lambda name, default: default):
+            executor = RosSegmentExecutor(resources(FakeState(), navigation=navigation))
+            executor.entry_refiner = refiner
+            outcome = executor.execute(segment, SegmentContext("mission-refine", cancelled))
+        return outcome, stair_client
+
+    def test_corrected_amcl_reapproaches_entry_once_then_climbs(self) -> None:
+        # Given: the floor manager re-initialized a confidently wrong AMCL pose.
+        navigation = FakeNavigation()
+        refiner = mock.Mock(return_value=SimpleNamespace(success=True, message="corrected: shift 0.76m"))
+        outcome, stair_client = self._run_stair_with_refiner(refiner, navigation)
+        # Then: one re-approach to the same entry location, then the stair goal.
+        self.assertEqual([r.location.id for r in navigation.requests], ["home"])
+        self.assertTrue(navigation.requests[0].entry_approach)
+        self.assertEqual(outcome.status.value, "SUCCESS")
+        self.assertEqual(len(stair_client.goals), 1)
+
+    def test_unchanged_or_failed_check_keeps_previous_behaviour(self) -> None:
+        for refiner in (mock.Mock(return_value=SimpleNamespace(success=False, message="unchanged: already agrees")),
+                        mock.Mock(side_effect=RuntimeError("service unavailable")),
+                        None):
+            with self.subTest(refiner=refiner):
+                navigation = FakeNavigation()
+                outcome, stair_client = self._run_stair_with_refiner(refiner, navigation)
+                self.assertEqual(navigation.requests, [])
+                self.assertEqual(outcome.status.value, "SUCCESS")
+                self.assertEqual(len(stair_client.goals), 1)
+
+    def test_failed_reapproach_is_not_a_new_gate(self) -> None:
+        navigation = FakeNavigation(); navigation.outcome = "NAVIGATION_FAILED"
+        refiner = mock.Mock(return_value=SimpleNamespace(success=True, message="corrected"))
+        outcome, stair_client = self._run_stair_with_refiner(refiner, navigation)
+        self.assertEqual(len(navigation.requests), 1)
+        self.assertEqual(outcome.status.value, "SUCCESS")
+        self.assertEqual(len(stair_client.goals), 1)
 
     def test_stair_entry_mismatch_sends_no_child_goal(self) -> None:
         # Given: stationary handoff succeeds but fresh AMCL rejects the canonical entry pose.

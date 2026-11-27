@@ -21,6 +21,7 @@ from stair_supervisor.configuration import Direction, StairProfile
 from stair_supervisor.msg import StairTraversalAction, StairTraversalGoal, StairTraversalResult
 
 from mission_manager.configuration import Location, ScanProfile
+from mission_manager.mission_types import SegmentExecutionStatus
 from mission_manager.mission_orchestrator import (
     RouteRecordingRequest,
     SegmentContext,
@@ -165,6 +166,8 @@ class RosSegmentExecutor(SegmentExecutor):
         self._child_waits = {}
         self.photo_settings = None
         self.photo_camera = None
+        # Optional pre-stair AMCL check (std_srvs/Trigger-like callable); None = off.
+        self.entry_refiner = None
         self.return_hold_location = None
 
     def execute(self, segment: RouteSegment, context: SegmentContext) -> SegmentExecution:
@@ -279,6 +282,41 @@ class RosSegmentExecutor(SegmentExecutor):
             return SegmentExecution.abort("move_base goal communication lost", "terminal LOST")
         return SegmentExecution.failed(4, getattr(self._navigation, "failure_reason", "") or "move_base navigation failed", "attempts={}".format(result.attempts))
 
+    def _refine_entry_localization(self, location, cancelled):
+        """Re-check AMCL against the map before a stair; re-approach once if corrected.
+
+        AMCL can be confidently wrong along a corridor (2026-11-18 3F: 0.75 m,
+        covariance ±4 cm), so the robot stops short of the stair. The floor
+        manager's bounded local scan match fixes such a pose. Any skip or error
+        keeps the previous behaviour: this is never an entry gate.
+        """
+        if self.entry_refiner is None:
+            return None
+        try:
+            response = self.entry_refiner()
+        except Exception as error:
+            rospy.logwarn('pre-stair AMCL check unavailable: %s', error)
+            return None
+        rospy.loginfo('pre-stair AMCL check at %s: %s', location.id, response.message)
+        if not response.success or cancelled():
+            return None
+        floor = self._state.floor_state()
+        result = self._navigate_location(location, int(floor.map_generation), cancelled, entry=True)
+        rospy.loginfo('pre-stair re-approach to %s after AMCL correction: %s %s',
+                      location.id, result.status.value, result.reason)
+        return result
+
+    @staticmethod
+    def ros_entry_refiner(name='/multifloor/refine_entry_localization', available_sec=1.0, call_sec=8.0):
+        """Bounded Trigger call: a missing service costs at most available_sec."""
+        from std_srvs.srv import Trigger
+        from multifloor_manager.ros_services import BoundedServiceCaller
+
+        def call():
+            rospy.wait_for_service(name, timeout=available_sec)
+            return BoundedServiceCaller(call_sec).call(name, rospy.ServiceProxy(name, Trigger))
+        return call
+
     def _stair_segment(self, segment: RouteSegment, context: SegmentContext) -> SegmentExecution:
         resumed = bool(context.resume_run_id)
         if resumed and self._state.floor_state().floor_id != segment.source_floor:
@@ -287,6 +325,10 @@ class RosSegmentExecutor(SegmentExecutor):
         if not resumed:
             expected_location = self._locations[segment.source_id]
             expected_pose = StairEntryPose(expected_location.x, expected_location.y, expected_location.yaw)
+            realigned = self._refine_entry_localization(expected_location, context.cancellation_requested)
+            if realigned is not None and realigned.status in (SegmentExecutionStatus.CANCELLED,
+                                                              SegmentExecutionStatus.ABORT):
+                return realigned
             try:
                 self._navigation.prepare_for_stair()
             except NavigationLifecycleError as error:

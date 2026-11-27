@@ -77,6 +77,8 @@ class StartupLocalization:
             self.action_subscribers.append(rospy.Subscriber(
                 topic, GoalStatusArray, lambda m, t=topic: self.store_action(t, m), queue_size=1))
         self.retry_service = rospy.Service('/multifloor/localize_auto', Trigger, self.retry)
+        self.entry_refine_service = rospy.Service('/multifloor/refine_entry_localization', Trigger, self.refine_entry)
+        self._entry_matcher = None
         self.publish('SEARCHING' if mode == 'auto' else 'NEEDS_POSE', 'waiting for map and scan')
         self.worker = threading.Thread(target=self.run, name='floor-start-localization', daemon=True)
         self.worker.start()
@@ -135,6 +137,112 @@ class StartupLocalization:
     def retry(self, _request):
         accepted = self.enqueue('auto', None)
         return TriggerResponse(success=accepted, message='search queued' if accepted else 'mission or floor transition active')
+
+    def entry_refine_blocker(self):
+        """Why a stopped pre-stair refinement cannot run now (None when it can).
+
+        Unlike enqueue(), an active mission is expected here: the mission asks
+        between its entry NAV and stair segments. move_base and stairs must be idle.
+        """
+        if self.request is not None:
+            return 'startup localization request pending'
+        if self.runtime.state != FloorState.READY:
+            return 'floor is not READY'
+        if self.supervisor is None or self.supervisor.state != SupervisorState.NAV:
+            return 'stair supervisor is not in NAV'
+        value = self.action_states.get('/move_base/status')
+        if value is not None and any(s.status in (0, 1, 6, 7) for s in value[1].status_list):
+            return 'move_base goal active'
+        if self.latest_map is None or not self.fresh_scan(self.scan) or not self.fresh(self.pose):
+            return 'no fresh map, scan, or AMCL pose'
+        if not self.stationary():
+            return 'robot not stationary'
+        return None
+
+    def refine_entry(self, _request):
+        """Correct a confidently wrong AMCL pose before stair entry.
+
+        A bounded local scan-to-map search around the current AMCL pose. When it
+        finds a clearly better, unambiguous pose, AMCL is re-initialized there
+        (the automatic 2D Pose Estimate). Otherwise nothing changes; the caller
+        proceeds exactly as before. Never a gate, never a motion command.
+        """
+        try:
+            # The robot has just stopped: allow a moment to settle and for a fresh scan.
+            settle = time.monotonic()+float(rospy.get_param('~entry_refine_settle_sec', 2.0))
+            while True:
+                with self.lock:
+                    blocker = self.entry_refine_blocker()
+                    grid, scan, pose, odom = self.latest_map, self.scan, self.pose, self.odom
+                transient = blocker in ('robot not stationary', 'no fresh map, scan, or AMCL pose')
+                if not blocker or not transient or time.monotonic() >= settle:
+                    break
+                time.sleep(.1)
+            if blocker:
+                return TriggerResponse(success=False, message='skipped: '+blocker)
+            identity = fingerprint_occupancy_grid(grid, Nanoseconds(rospy.Time.now().to_nsec())).identity()
+            if identity != self.runtime.map_state.current_fingerprint.identity():
+                return TriggerResponse(success=False, message='skipped: observed map does not match selected floor')
+            if self._entry_matcher is None or self._entry_matcher[0] != identity:
+                origin = grid.info.origin
+                self._entry_matcher = (identity, ScanMatcher(
+                    np.array(grid.data).reshape(grid.info.height, grid.info.width), grid.info.resolution,
+                    (origin.position.x, origin.position.y, yaw(origin.orientation)),
+                    **rospy.get_param('~startup_matching', {})))
+            matcher = self._entry_matcher[1]
+            p, q = pose.pose.pose.position, pose.pose.pose.orientation
+            match = matcher.local_refine(self.scan_points(scan), (p.x, p.y, yaw(q)),
+                                         span=float(rospy.get_param('~entry_refine_span_m', 1.0)))
+            detail = 'shift %.2fm score %.2f->%.2f margin %.2f' % (match.shift_m, match.current_score, match.score, match.margin)
+            reason = match.correction(matcher.min_hit, matcher.min_margin)
+            if reason:
+                return TriggerResponse(success=False, message='unchanged: '+reason)
+            p0, p1 = odom.pose.pose.position, self.odom.pose.pose.position
+            turn = yaw(odom.pose.pose.orientation)-yaw(self.odom.pose.pose.orientation)
+            if math.hypot(p0.x-p1.x, p0.y-p1.y) > .05 or abs(math.atan2(math.sin(turn), math.cos(turn))) > .03:
+                return TriggerResponse(success=False, message='skipped: robot moved during search')
+            corrected = PoseWithCovarianceStamped()
+            corrected.header.frame_id = 'map'
+            corrected.pose.pose.position.x, corrected.pose.pose.position.y = match.pose[:2]
+            corrected.pose.pose.orientation.z = math.sin(match.pose[2]/2)
+            corrected.pose.pose.orientation.w = math.cos(match.pose[2]/2)
+            corrected.pose.covariance[0] = corrected.pose.covariance[7] = .04
+            corrected.pose.covariance[35] = .03
+            with self.lock:
+                blocker = self.entry_refine_blocker()
+                if blocker:
+                    return TriggerResponse(success=False, message='skipped: '+blocker)
+                corrected.header.stamp = rospy.Time.now()
+                self.node.initialpose_publisher.publish(corrected)
+            # AMCL is already re-initialized: report success even if what follows fails.
+            try:
+                rospy.logwarn('pre-stair AMCL correction: %s from (%.2f, %.2f) to (%.2f, %.2f)',
+                              detail, p.x, p.y, match.pose[0], match.pose[1])
+                self.publish('READY', 'entry AMCL corrected: '+detail, source='entry',
+                             x=match.pose[0], y=match.pose[1], yaw=match.pose[2], score=match.score, margin=match.margin)
+                # Let AMCL take the new pose and a few stationary scan updates.
+                self._await_corrected_pose(corrected, match.pose)
+            except Exception as error:
+                rospy.logwarn('pre-stair AMCL correction settle wait: %s', error)
+            return TriggerResponse(success=True, message='corrected: '+detail)
+        except Exception as error:
+            rospy.logwarn('pre-stair AMCL check skipped: %s', error)
+            return TriggerResponse(success=False, message='skipped: '+str(error))
+
+    def _await_corrected_pose(self, corrected, target):
+        deadline = time.monotonic()+3.
+        while time.monotonic() < deadline:
+            try:
+                self.node.services.call(self.node.nomotion_name, self.node.nomotion_update)
+            except Exception:
+                pass
+            with self.lock:
+                current = self.pose
+            if (current is not None and current.header.stamp >= corrected.header.stamp
+                    and math.hypot(current.pose.pose.position.x-target[0],
+                                   current.pose.pose.position.y-target[1]) < .25):
+                break
+            time.sleep(.2)
 
     def current(self, generation):
         return generation == self.generation and not rospy.is_shutdown()

@@ -73,6 +73,29 @@ class MatchingTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             ScanMatcher(room(),.05,(0,0,0)).search(np.full((90,2),np.nan))
 
+    def test_local_refine_corrects_confidently_wrong_pose(self):
+        grid=room();true=(6.26,1.11,-1.27)
+        matcher=ScanMatcher(grid,.05,(0,0,0));scan=raycast(grid,true)
+        wrong=(true[0]+.45,true[1]+.55,true[2]+.03)
+        match=matcher.local_refine(scan,wrong)
+        self.assertIsNone(match.correction(matcher.min_hit,matcher.min_margin),match)
+        self.assertLess(math.hypot(match.pose[0]-true[0],match.pose[1]-true[1]),.06)
+        self.assertGreater(match.score-match.current_score,.10)
+
+    def test_local_refine_keeps_agreeing_pose(self):
+        grid=room();true=(3.71,4.79,2.65)
+        matcher=ScanMatcher(grid,.05,(0,0,0))
+        match=matcher.local_refine(raycast(grid,true),(true[0]+.04,true[1]-.03,true[2]))
+        self.assertIn('already agrees',match.correction(matcher.min_hit,matcher.min_margin))
+
+    def test_local_refine_refuses_featureless_corridor(self):
+        grid=np.full((60,400),-1,dtype=np.int16);grid[20:40,:]=0;grid[18:20,:]=grid[40:42,:]=100
+        matcher=ScanMatcher(grid,.05,(0,0,0))
+        true=(10.,1.5,0.);scan=raycast(grid,true)
+        scan=scan[np.hypot(scan[:,0],scan[:,1])<8.]  # far ends out of range
+        match=matcher.local_refine(scan,(true[0]+.7,true[1],0.))
+        self.assertIsNotNone(match.correction(matcher.min_hit,matcher.min_margin),match)
+
 
 if __name__=='__main__':
     unittest.main()

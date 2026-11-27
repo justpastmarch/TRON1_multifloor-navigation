@@ -19,6 +19,35 @@ class Match:
     unique: bool
 
 
+@dataclass(frozen=True)
+class LocalMatch:
+    pose: tuple
+    score: float
+    hit_fraction: float
+    current_score: float
+    current_hit_fraction: float
+    margin: float
+    shift_m: float
+
+    def correction(self, min_hit, min_margin, min_gain=.10, min_shift=.30):
+        """Reason string when the local pose is not a clear correction, else None.
+
+        min_shift 0.30 m (2026-11 replay of 77 field stair entries): the 2D local
+        optimum differed from a correct AMCL pose by up to 0.28 m (5F->RF, checked
+        against the stair template), while real AMCL errors were 0.30-0.79 m.
+        Smaller offsets are absorbed by the entry registration window anyway.
+        """
+        if self.shift_m < min_shift:
+            return 'current pose already agrees (shift %.2fm)' % self.shift_m
+        if self.hit_fraction < min_hit or self.score < min_hit:
+            return 'local pose does not match map (score %.2f hit %.2f)' % (self.score, self.hit_fraction)
+        if self.score - self.current_score < min_gain:
+            return 'no clear improvement (%.2f -> %.2f)' % (self.current_score, self.score)
+        if self.margin < min_margin:
+            return 'ambiguous along corridor (margin %.2f)' % self.margin
+        return None
+
+
 class ScanMatcher:
     def __init__(self, grid, resolution, origin, step=0.40, beams=90,
                  min_hit=0.65, min_margin=0.06):
@@ -90,6 +119,39 @@ class ScanMatcher:
                 if len(selected) == count:
                     break
         return selected
+
+    def local_refine(self, scan, pose, span=1.0, yaw_span_deg=5.0, separation=.30):
+        """Search only around the current pose; return the best local pose.
+
+        AMCL's tight particle cloud cannot reach a true pose ~1 m away; this
+        bounded search can. It never commands motion and decides nothing itself.
+        """
+        points = self.points(scan)
+        pose = np.asarray(pose, dtype=float)
+        if pose.shape != (3,) or not np.isfinite(pose).all() or not span > 0:
+            raise ValueError("invalid local refinement pose or span")
+        current, current_hit = self.score([pose], points)
+        dx, dy, da = np.meshgrid(np.arange(-span, span+.025, .05), np.arange(-span, span+.025, .05),
+                                 np.deg2rad(np.arange(-yaw_span_deg, yaw_span_deg+.5, 1.)), indexing='ij')
+        poses = np.column_stack((dx.ravel(), dy.ravel(), da.ravel())) + pose
+        scores = np.empty(len(poses))
+        for offset in range(0, len(poses), 4096):
+            scores[offset:offset+4096] = self.score(poses[offset:offset+4096], points)[0]
+        winner = int(np.argmax(scores))
+        fine = np.meshgrid(np.arange(-.05, .051, .0125), np.arange(-.05, .051, .0125),
+                           np.deg2rad(np.arange(-1., 1.01, .25)), indexing='ij')
+        refined = np.column_stack([v.ravel() for v in fine]) + poses[winner]
+        fine_scores, _ = self.score(refined, points)
+        best = tuple(refined[int(np.argmax(fine_scores))])
+        score = float(np.max(fine_scores))
+        # Margin to the best clearly different local pose: a long, featureless
+        # corridor gives a flat ridge, which is not a usable correction.
+        distance = np.hypot(poses[:, 0]-best[0], poses[:, 1]-best[1])
+        rival = scores[distance > separation]
+        margin = score - float(np.max(rival)) if len(rival) else 1.
+        _, hit = self.score([best], points)
+        shift = math.hypot(best[0]-pose[0], best[1]-pose[1])
+        return LocalMatch(best, score, float(hit[0]), float(current[0]), float(current_hit[0]), margin, shift)
 
     def search(self, scan, cancelled=lambda: False):
         points = self.points(scan)

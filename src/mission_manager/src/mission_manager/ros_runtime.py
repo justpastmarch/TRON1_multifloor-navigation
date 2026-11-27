@@ -107,6 +107,9 @@ def create_mission_action_server() -> MissionActionServer:
             ),
         )
     )
+    entry_refine_service = rospy.get_param("~entry_refine_service", "/multifloor/refine_entry_localization")
+    if entry_refine_service:
+        segment_executor.entry_refiner = RosSegmentExecutor.ros_entry_refiner(entry_refine_service)
     def floor_anchor(location_id):
         floor = state.floor_state()
         locations = {x.id: x for x in configuration.locations}
